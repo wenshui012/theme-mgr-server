@@ -3,5 +3,8 @@
   "version": "1.0.0",
   "type": "commonjs",
   "main": "index.js",
+  "scripts": {
+    "test": "node --test tests/*.test.js"
+  },
   "description": "Server-side storage backend for the SillyTavern Theme Manager extension."
 }
