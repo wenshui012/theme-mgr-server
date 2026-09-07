@@ -24,6 +24,9 @@ const AVATAR_CAPABILITY_VERSION = 1;
 const AVATAR_BINDINGS_VERSION = 4;
 const GC_GRACE_MS = 24 * 60 * 60 * 1000;
 
+const avatarImageVerificationCache = new Map();
+const avatarImageVerificationStats = { statCalls: 0, hashCalls: 0, bytesHashed: 0 };
+
 const DATA_URL_RE = /^data:image\/([a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)$/;
 const SAFE_IMAGE_NAME_RE = /^[a-f0-9]{40}\.[a-z0-9]+$/i;
 const ALLOWED_EXTENSIONS = new Set(['jpg', 'png', 'webp', 'gif', 'bmp']);
@@ -278,35 +281,106 @@ function collectAvatarReferencedImages(manifest, refs) {
     });
 }
 
+function avatarImageRefSignature(ref) {
+    return [ref.name, ref.url, ref.sha256, ref.bytes, ref.mime].join('\u001f');
+}
+
+function avatarImageStatSignature(stat) {
+    return [stat.size, stat.mtimeMs, stat.ctimeMs, stat.dev, stat.ino].join('\u001f');
+}
+
+function avatarImageCacheKey(imagesDir, name) {
+    return path.resolve(imagesDir) + '\u001f' + name;
+}
+
+function clearAvatarImageVerificationCache() {
+    avatarImageVerificationCache.clear();
+}
+
+function resetAvatarImageVerificationStats() {
+    avatarImageVerificationStats.statCalls = 0;
+    avatarImageVerificationStats.hashCalls = 0;
+    avatarImageVerificationStats.bytesHashed = 0;
+}
+
+function getAvatarImageVerificationStats() {
+    return { ...avatarImageVerificationStats, cacheEntries: avatarImageVerificationCache.size };
+}
+
+async function statAvatarImage(filePath, normalized) {
+    avatarImageVerificationStats.statCalls += 1;
+    try { return await fsp.stat(filePath); }
+    catch (error) {
+        avatarImageVerificationCache.delete(avatarImageCacheKey(path.dirname(filePath), normalized.name));
+        throw avatarError('AVATAR_IMAGE_MISSING', 'Referenced avatar image is missing', 422, { name: normalized.name, cause: error.code });
+    }
+}
+
 async function verifyAvatarImageRef(ref, imagesDir = IMAGES_DIR) {
     const normalized = validateAvatarImageRef(ref, 'Avatar image reference');
     const filePath = path.join(imagesDir, normalized.name);
+    const cacheKey = avatarImageCacheKey(imagesDir, normalized.name);
+    const refSignature = avatarImageRefSignature(normalized);
+    const initialStat = await statAvatarImage(filePath, normalized);
+    const initialStatSignature = avatarImageStatSignature(initialStat);
+    const cached = avatarImageVerificationCache.get(cacheKey);
+    if (cached && cached.refSignature === refSignature && cached.statSignature === initialStatSignature) {
+        return normalized;
+    }
+
     let raw;
     try { raw = await fsp.readFile(filePath); }
     catch (error) {
+        avatarImageVerificationCache.delete(cacheKey);
         throw avatarError('AVATAR_IMAGE_MISSING', 'Referenced avatar image is missing', 422, { name: normalized.name, cause: error.code });
     }
+    avatarImageVerificationStats.hashCalls += 1;
+    avatarImageVerificationStats.bytesHashed += raw.length;
     const ext = normalized.name.split('.').pop().toLowerCase();
     const mime = 'image/' + (ext === 'jpg' ? 'jpeg' : ext);
     const sha1 = crypto.createHash('sha1').update(raw).digest('hex');
     const sha256 = 'sha256:' + crypto.createHash('sha256').update(raw).digest('hex');
     if (normalized.name !== sha1 + '.' + ext || raw.length !== normalized.bytes || mime !== normalized.mime || sha256 !== normalized.sha256) {
+        avatarImageVerificationCache.delete(cacheKey);
         throw avatarError('AVATAR_IMAGE_INVALID', 'Referenced avatar image metadata does not match stored bytes', 422, { name: normalized.name });
     }
+
+    const finalStat = await statAvatarImage(filePath, normalized);
+    const finalStatSignature = avatarImageStatSignature(finalStat);
+    if (initialStatSignature !== finalStatSignature || finalStat.size !== raw.length) {
+        avatarImageVerificationCache.delete(cacheKey);
+        throw avatarError('AVATAR_IMAGE_INVALID', 'Referenced avatar image changed while it was being verified', 422, {
+            name: normalized.name,
+            cause: 'file-changed-during-verification',
+        });
+    }
+    avatarImageVerificationCache.set(cacheKey, { refSignature, statSignature: finalStatSignature });
     return normalized;
 }
 
-async function verifyAvatarManifestImages(manifest, imagesDir = IMAGES_DIR) {
-    const seen = new Map();
+async function verifyAvatarManifestImages(manifest, imagesDir = IMAGES_DIR, options = {}) {
+    const seen = options.session || new Map();
     for (const asset of manifest.assets) {
         for (const ref of [asset.image, asset.thumbnail]) {
-            if (!seen.has(ref.name)) seen.set(ref.name, verifyAvatarImageRef(ref, imagesDir));
-            await seen.get(ref.name);
+            const normalized = validateAvatarImageRef(ref, 'Avatar image reference');
+            const refSignature = avatarImageRefSignature(normalized);
+            const existing = seen.get(normalized.name);
+            if (existing) {
+                if (existing.refSignature !== refSignature) {
+                    throw avatarError('AVATAR_IMAGE_INVALID', 'The same avatar image name has conflicting metadata', 422, { name: normalized.name });
+                }
+                await existing.promise;
+                continue;
+            }
+            const promise = verifyAvatarImageRef(normalized, imagesDir);
+            seen.set(normalized.name, { refSignature, promise });
+            await promise;
         }
     }
+    return seen;
 }
 
-async function readAvatarDataset(filePath = AVATAR_DATA_FILE, imagesDir = IMAGES_DIR) {
+async function readAvatarDataset(filePath = AVATAR_DATA_FILE, imagesDir = IMAGES_DIR, options = {}) {
     let raw;
     try { raw = await fsp.readFile(filePath, 'utf8'); }
     catch (error) {
@@ -324,7 +398,7 @@ async function readAvatarDataset(filePath = AVATAR_DATA_FILE, imagesDir = IMAGES
     const manifest = validateAvatarManifest(parsed.manifest);
     const fingerprint = manifestFingerprint(manifest);
     if (parsed.fingerprint !== fingerprint) throw avatarError('AVATAR_DATASET_INVALID', 'Avatar dataset fingerprint does not match its manifest', 422);
-    await verifyAvatarManifestImages(manifest, imagesDir);
+    if (options.verifyImages !== false) await verifyAvatarManifestImages(manifest, imagesDir);
     return {
         state: 'present',
         dataset: {
@@ -344,7 +418,7 @@ async function commitAvatarManifest(input, filePath = AVATAR_DATA_FILE, imagesDi
         throw avatarError('AVATAR_COMMIT_INVALID', 'Avatar manifest commit header is invalid', 400);
     }
     const manifest = validateAvatarManifest(input.manifest);
-    const current = await readAvatarDataset(filePath, imagesDir);
+    const current = await readAvatarDataset(filePath, imagesDir, { verifyImages: false });
     if (current.state === 'empty') {
         if (input.expectedRevision !== 0) {
             throw avatarError('AVATAR_REVISION_CONFLICT', 'Avatar revision conflict', 409, { datasetId: null, revision: 0 });
@@ -355,7 +429,11 @@ async function commitAvatarManifest(input, filePath = AVATAR_DATA_FILE, imagesDi
             revision: current.dataset.revision,
         });
     }
-    await verifyAvatarManifestImages(manifest, imagesDir);
+    const verificationSession = new Map();
+    if (current.state === 'present') {
+        await verifyAvatarManifestImages(current.dataset.manifest, imagesDir, { session: verificationSession });
+    }
+    await verifyAvatarManifestImages(manifest, imagesDir, { session: verificationSession });
     const dataset = {
         schemaVersion: AVATAR_SCHEMA_VERSION,
         datasetId: input.datasetId,
@@ -365,7 +443,11 @@ async function commitAvatarManifest(input, filePath = AVATAR_DATA_FILE, imagesDi
         manifest,
     };
     await writeJsonAtomic(filePath, dataset);
-    const verified = await readAvatarDataset(filePath, imagesDir);
+    const verified = await readAvatarDataset(filePath, imagesDir, { verifyImages: false });
+    if (verified.state !== 'present' || verified.dataset.datasetId !== dataset.datasetId ||
+        verified.dataset.revision !== dataset.revision || verified.dataset.fingerprint !== dataset.fingerprint) {
+        throw avatarError('AVATAR_DATASET_INVALID', 'Avatar dataset atomic write verification failed', 500);
+    }
     return verified.dataset;
 }
 
@@ -598,7 +680,11 @@ module.exports = {
         collectAvatarReferencedImages,
         gcImages,
         verifyAvatarImageRef,
+        verifyAvatarManifestImages,
         readAvatarDataset,
         commitAvatarManifest,
+        clearAvatarImageVerificationCache,
+        resetAvatarImageVerificationStats,
+        getAvatarImageVerificationStats,
     },
 };

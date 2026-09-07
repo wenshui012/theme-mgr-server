@@ -172,3 +172,135 @@ test('GC keeps formal avatar references and removes only an old unreferenced ima
     await fs.access(path.join(f.imagesDir, currentManifest.assets[0].thumbnail.name));
     await assert.rejects(fs.access(path.join(f.imagesDir, orphan.name)));
 });
+
+test('binding-only commit reuses verified image blobs and advances one revision', async t => {
+    const f = await fixture();
+    t.after(() => fs.rm(f.root, { recursive: true, force: true }));
+    api.clearAvatarImageVerificationCache();
+    const initial = await manifest(f.imagesDir);
+    await api.commitAvatarManifest({ expectedRevision: 0, datasetId: 'dataset-test-a', manifest: initial }, f.filePath, f.imagesDir);
+
+    const changed = JSON.parse(JSON.stringify(initial));
+    changed.bindings[0].view.x = 1;
+    changed.bindings[0].updatedAt = '2026-09-06T00:01:00.000Z';
+    api.resetAvatarImageVerificationStats();
+    const committed = await api.commitAvatarManifest({
+        expectedRevision: 1,
+        datasetId: 'dataset-test-a',
+        manifest: changed,
+    }, f.filePath, f.imagesDir);
+
+    const stats = api.getAvatarImageVerificationStats();
+    assert.equal(committed.revision, 2);
+    assert.equal(stats.hashCalls, 0);
+    assert.equal(stats.bytesHashed, 0);
+    assert.equal(stats.statCalls, 2);
+});
+
+test('adding one asset hashes only its new image and thumbnail', async t => {
+    const f = await fixture();
+    t.after(() => fs.rm(f.root, { recursive: true, force: true }));
+    api.clearAvatarImageVerificationCache();
+    const initial = await manifest(f.imagesDir);
+    await api.commitAvatarManifest({ expectedRevision: 0, datasetId: 'dataset-test-a', manifest: initial }, f.filePath, f.imagesDir);
+
+    const changed = JSON.parse(JSON.stringify(initial));
+    const added = JSON.parse(JSON.stringify(changed.assets[0]));
+    added.id = 'avatar-b';
+    added.name = 'Avatar B';
+    added.image = await imageRef(f.imagesDir, 'second-main-image');
+    added.thumbnail = await imageRef(f.imagesDir, 'second-thumbnail-image');
+    changed.assets.push(added);
+    api.resetAvatarImageVerificationStats();
+    await api.commitAvatarManifest({ expectedRevision: 1, datasetId: 'dataset-test-a', manifest: changed }, f.filePath, f.imagesDir);
+
+    const stats = api.getAvatarImageVerificationStats();
+    assert.equal(stats.hashCalls, 2);
+    assert.equal(stats.bytesHashed, added.image.bytes + added.thumbnail.bytes);
+});
+
+test('external image modification and deletion invalidate trusted cache entries', async t => {
+    const f = await fixture();
+    t.after(() => fs.rm(f.root, { recursive: true, force: true }));
+    api.clearAvatarImageVerificationCache();
+    const current = await manifest(f.imagesDir);
+    await api.commitAvatarManifest({ expectedRevision: 0, datasetId: 'dataset-test-a', manifest: current }, f.filePath, f.imagesDir);
+
+    const imagePath = path.join(f.imagesDir, current.assets[0].image.name);
+    await fs.writeFile(imagePath, Buffer.from('evil-image'));
+    const changedTime = new Date(Date.now() + 60_000);
+    await fs.utimes(imagePath, changedTime, changedTime);
+    await assert.rejects(
+        api.readAvatarDataset(f.filePath, f.imagesDir),
+        error => error.code === 'AVATAR_IMAGE_INVALID'
+    );
+
+    await fs.writeFile(imagePath, Buffer.from('main-image'));
+    await fs.utimes(imagePath, new Date(), new Date());
+    await api.readAvatarDataset(f.filePath, f.imagesDir);
+    await fs.unlink(path.join(f.imagesDir, current.assets[0].thumbnail.name));
+    await assert.rejects(
+        api.readAvatarDataset(f.filePath, f.imagesDir),
+        error => error.code === 'AVATAR_IMAGE_MISSING'
+    );
+});
+
+test('server restart cache miss fully verifies once and later reads avoid rehashing', async t => {
+    const f = await fixture();
+    t.after(() => fs.rm(f.root, { recursive: true, force: true }));
+    api.clearAvatarImageVerificationCache();
+    const current = await manifest(f.imagesDir);
+    await api.commitAvatarManifest({ expectedRevision: 0, datasetId: 'dataset-test-a', manifest: current }, f.filePath, f.imagesDir);
+
+    api.clearAvatarImageVerificationCache();
+    api.resetAvatarImageVerificationStats();
+    await api.readAvatarDataset(f.filePath, f.imagesDir);
+    assert.equal(api.getAvatarImageVerificationStats().hashCalls, 2);
+
+    api.resetAvatarImageVerificationStats();
+    await api.readAvatarDataset(f.filePath, f.imagesDir);
+    assert.equal(api.getAvatarImageVerificationStats().hashCalls, 0);
+    assert.equal(api.getAvatarImageVerificationStats().statCalls, 2);
+});
+
+test('CAS conflict is rejected before any image stat or hash work', async t => {
+    const f = await fixture();
+    t.after(() => fs.rm(f.root, { recursive: true, force: true }));
+    api.clearAvatarImageVerificationCache();
+    const current = await manifest(f.imagesDir);
+    await api.commitAvatarManifest({ expectedRevision: 0, datasetId: 'dataset-test-a', manifest: current }, f.filePath, f.imagesDir);
+
+    api.clearAvatarImageVerificationCache();
+    api.resetAvatarImageVerificationStats();
+    await assert.rejects(
+        api.commitAvatarManifest({ expectedRevision: 0, datasetId: 'dataset-test-a', manifest: current }, f.filePath, f.imagesDir),
+        error => error.code === 'AVATAR_REVISION_CONFLICT' && error.status === 409
+    );
+    assert.deepEqual(api.getAvatarImageVerificationStats(), {
+        statCalls: 0,
+        hashCalls: 0,
+        bytesHashed: 0,
+        cacheEntries: 0,
+    });
+});
+
+test('GC remains blocked when a referenced avatar image changes externally', async t => {
+    const f = await fixture();
+    t.after(() => fs.rm(f.root, { recursive: true, force: true }));
+    api.clearAvatarImageVerificationCache();
+    const current = await manifest(f.imagesDir);
+    await api.commitAvatarManifest({ expectedRevision: 0, datasetId: 'dataset-test-a', manifest: current }, f.filePath, f.imagesDir);
+    const imagePath = path.join(f.imagesDir, current.assets[0].image.name);
+    await fs.writeFile(imagePath, Buffer.from('evil-image'));
+    const changedTime = new Date(Date.now() + 60_000);
+    await fs.utimes(imagePath, changedTime, changedTime);
+
+    await assert.rejects(
+        api.gcImages(true, {
+            dataFile: path.join(f.root, 'theme-manager.json'),
+            avatarDataFile: f.filePath,
+            imagesDir: f.imagesDir,
+        }),
+        error => error.code === 'AVATAR_GC_BLOCKED' && error.status === 409
+    );
+});
