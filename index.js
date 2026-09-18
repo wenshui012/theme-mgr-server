@@ -451,11 +451,22 @@ async function commitAvatarManifest(input, filePath = AVATAR_DATA_FILE, imagesDi
     return verified.dataset;
 }
 
-let avatarWriteQueue = Promise.resolve();
-function withAvatarWriteLock(task) {
-    const result = avatarWriteQueue.then(task, task);
-    avatarWriteQueue = result.catch(() => {});
+let storageWriteQueue = Promise.resolve();
+function withStorageWriteLock(task) {
+    const result = storageWriteQueue.then(task, task);
+    storageWriteQueue = result.catch(() => {});
     return result;
+}
+
+function normalizeExpectedGcFiles(value) {
+    if (!Array.isArray(value)) {
+        throw avatarError('IMAGE_GC_CONFIRMATION_REQUIRED', 'A dry-run file list is required before image GC', 400);
+    }
+    const normalized = value.map(file => String(file || ''));
+    if (normalized.some(file => !isValidImageName(file)) || new Set(normalized).size !== normalized.length) {
+        throw avatarError('IMAGE_GC_CONFIRMATION_INVALID', 'The image GC confirmation list is invalid', 400);
+    }
+    return normalized.sort();
 }
 
 async function gcImages(dryRun, options = {}) {
@@ -477,26 +488,61 @@ async function gcImages(dryRun, options = {}) {
     try {
         files = await fsp.readdir(imagesDir);
     } catch (err) {
-        if (err && err.code === 'ENOENT') return { kept: 0, removed: 0, files: [] };
+        if (err && err.code === 'ENOENT') return { kept: 0, removed: 0, bytes: 0, files: [] };
         throw err;
     }
 
     const now = Date.now();
     const removable = [];
+    let removableBytes = 0;
     for (const file of files) {
         if (!isValidImageName(file) || refs.has(file)) continue;
         try {
             const stat = await fsp.stat(path.join(imagesDir, file));
-            if (now - stat.mtimeMs >= GC_GRACE_MS) removable.push(file);
+            if (now - stat.mtimeMs >= GC_GRACE_MS) {
+                removable.push(file);
+                removableBytes += stat.size;
+            }
         } catch { /* ignore files that disappeared during the scan */ }
     }
+    removable.sort();
     if (!dryRun) {
+        const expected = normalizeExpectedGcFiles(options.expectedFiles);
+        if (expected.length !== removable.length || expected.some((file, index) => file !== removable[index])) {
+            throw avatarError('IMAGE_GC_CHANGED', 'The image GC candidate list changed; scan again before deleting', 409, {
+                expected: expected.length,
+                current: removable.length,
+            });
+        }
         for (const file of removable) {
-            try { await fsp.unlink(path.join(imagesDir, file)); } catch { /* ignore */ }
+            await fsp.unlink(path.join(imagesDir, file));
         }
     }
 
-    return { kept: refs.size, removed: removable.length, files: removable };
+    return { kept: refs.size, removed: removable.length, bytes: removableBytes, files: removable };
+}
+
+function statusPayload() {
+    return {
+        ok: true,
+        version: 3,
+        name: info.name,
+        capabilities: {
+            avatarStorage: {
+                version: AVATAR_CAPABILITY_VERSION,
+                manifestVersion: AVATAR_SCHEMA_VERSION,
+                revisionCas: true,
+                verifiedImageMetadata: true,
+            },
+            imageGarbageCollection: {
+                version: 1,
+                avatarAware: true,
+                dryRun: true,
+                exactCommit: true,
+                graceMs: GC_GRACE_MS,
+            },
+        },
+    };
 }
 
 async function init(router) {
@@ -504,19 +550,7 @@ async function init(router) {
     router.use(express.json({ limit: '64mb' }));
 
     router.get('/status', (_req, res) => {
-        res.json({
-            ok: true,
-            version: 2,
-            name: info.name,
-            capabilities: {
-                avatarStorage: {
-                    version: AVATAR_CAPABILITY_VERSION,
-                    manifestVersion: AVATAR_SCHEMA_VERSION,
-                    revisionCas: true,
-                    verifiedImageMetadata: true,
-                },
-            },
-        });
+        res.json(statusPayload());
     });
 
     router.get('/data', async (_req, res) => {
@@ -535,8 +569,10 @@ async function init(router) {
             if (!body || typeof body !== 'object' || Array.isArray(body)) {
                 return res.status(400).json({ ok: false, error: 'Body must be a JSON object' });
             }
-            await externalizeImages(body);
-            await writeJsonAtomic(DATA_FILE, body);
+            await withStorageWriteLock(async () => {
+                await externalizeImages(body);
+                await writeJsonAtomic(DATA_FILE, body);
+            });
             res.json({ ok: true, data: body });
         } catch (err) {
             console.error('[theme-manager] PUT /data failed:', err.message);
@@ -571,7 +607,7 @@ async function init(router) {
 
     router.put('/avatars/manifest', async (req, res) => {
         try {
-            const dataset = await withAvatarWriteLock(() => commitAvatarManifest(req.body));
+            const dataset = await withStorageWriteLock(() => commitAvatarManifest(req.body));
             res.json({
                 ok: true,
                 state: 'present',
@@ -642,7 +678,12 @@ async function init(router) {
 
     router.post('/gc', async (req, res) => {
         try {
-            const result = await gcImages(!!(req.body && req.body.dryRun));
+            const dryRun = !!(req.body && req.body.dryRun);
+            const expectedFiles = req.body && req.body.expectedFiles;
+            if (!dryRun && !Array.isArray(expectedFiles)) {
+                throw avatarError('IMAGE_GC_CONFIRMATION_REQUIRED', 'Run image GC in dry-run mode before deleting', 400);
+            }
+            const result = await withStorageWriteLock(() => gcImages(dryRun, { expectedFiles }));
             res.json({ ok: true, ...result });
         } catch (err) {
             console.error('[theme-manager] POST /gc failed:', err.message);
@@ -678,7 +719,9 @@ module.exports = {
         manifestFingerprint,
         validateAvatarManifest,
         collectAvatarReferencedImages,
+        normalizeExpectedGcFiles,
         gcImages,
+        statusPayload,
         verifyAvatarImageRef,
         verifyAvatarManifestImages,
         readAvatarDataset,

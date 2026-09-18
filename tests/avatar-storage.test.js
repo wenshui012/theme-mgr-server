@@ -153,24 +153,78 @@ test('avatar references are included in the GC reference set', async () => {
     ]);
 });
 
+test('status advertises avatar-aware exact-confirmation image GC', () => {
+    const status = api.statusPayload();
+    assert.equal(status.version, 3);
+    assert.deepEqual(status.capabilities.imageGarbageCollection, {
+        version: 1,
+        avatarAware: true,
+        dryRun: true,
+        exactCommit: true,
+        graceMs: api.GC_GRACE_MS,
+    });
+});
+
 test('GC keeps formal avatar references and removes only an old unreferenced image', async t => {
     const f = await fixture();
     t.after(() => fs.rm(f.root, { recursive: true, force: true }));
     const currentManifest = await manifest(f.imagesDir);
     await api.commitAvatarManifest({ expectedRevision: 0, datasetId: 'dataset-test-a', manifest: currentManifest }, f.filePath, f.imagesDir);
+    const themeImage = await imageRef(f.imagesDir, 'theme-preview-image');
+    const dataFile = path.join(f.root, 'theme-manager.json');
+    await fs.writeFile(dataFile, JSON.stringify({
+        themeMeta: { Example: { imageData: '/api/plugins/theme-manager/images/' + themeImage.name } },
+    }), 'utf8');
+    const youngOrphan = await imageRef(f.imagesDir, 'young-orphan-image');
     const orphan = await imageRef(f.imagesDir, 'old-orphan-image');
     const old = new Date(Date.now() - api.GC_GRACE_MS - 60_000);
     await fs.utimes(path.join(f.imagesDir, orphan.name), old, old);
+    const scan = await api.gcImages(true, {
+        dataFile,
+        avatarDataFile: f.filePath,
+        imagesDir: f.imagesDir,
+    });
+    assert.equal(scan.bytes, Buffer.byteLength('old-orphan-image'));
     const result = await api.gcImages(false, {
+        dataFile,
+        avatarDataFile: f.filePath,
+        imagesDir: f.imagesDir,
+        expectedFiles: scan.files,
+    });
+    assert.equal(result.removed, 1);
+    assert.equal(result.bytes, scan.bytes);
+    assert.deepEqual(result.files, [orphan.name]);
+    await fs.access(path.join(f.imagesDir, currentManifest.assets[0].image.name));
+    await fs.access(path.join(f.imagesDir, currentManifest.assets[0].thumbnail.name));
+    await fs.access(path.join(f.imagesDir, themeImage.name));
+    await fs.access(path.join(f.imagesDir, youngOrphan.name));
+    await assert.rejects(fs.access(path.join(f.imagesDir, orphan.name)));
+});
+
+test('GC refuses deletion when the confirmed orphan list changes', async t => {
+    const f = await fixture();
+    t.after(() => fs.rm(f.root, { recursive: true, force: true }));
+    const first = await imageRef(f.imagesDir, 'first-old-orphan');
+    const old = new Date(Date.now() - api.GC_GRACE_MS - 60_000);
+    await fs.utimes(path.join(f.imagesDir, first.name), old, old);
+    const scan = await api.gcImages(true, {
         dataFile: path.join(f.root, 'theme-manager.json'),
         avatarDataFile: f.filePath,
         imagesDir: f.imagesDir,
     });
-    assert.equal(result.removed, 1);
-    assert.deepEqual(result.files, [orphan.name]);
-    await fs.access(path.join(f.imagesDir, currentManifest.assets[0].image.name));
-    await fs.access(path.join(f.imagesDir, currentManifest.assets[0].thumbnail.name));
-    await assert.rejects(fs.access(path.join(f.imagesDir, orphan.name)));
+    const second = await imageRef(f.imagesDir, 'second-old-orphan');
+    await fs.utimes(path.join(f.imagesDir, second.name), old, old);
+    await assert.rejects(
+        api.gcImages(false, {
+            dataFile: path.join(f.root, 'theme-manager.json'),
+            avatarDataFile: f.filePath,
+            imagesDir: f.imagesDir,
+            expectedFiles: scan.files,
+        }),
+        error => error.code === 'IMAGE_GC_CHANGED' && error.status === 409
+    );
+    await fs.access(path.join(f.imagesDir, first.name));
+    await fs.access(path.join(f.imagesDir, second.name));
 });
 
 test('binding-only commit reuses verified image blobs and advances one revision', async t => {
